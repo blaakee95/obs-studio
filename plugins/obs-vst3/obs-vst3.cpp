@@ -34,11 +34,11 @@
 #include <obs-nix-platform.h>
 #endif
 #include <util/bmem.h>
-#include <util/darray.h>
 #include <util/deque.h>
 #include <util/pipe.h>
 #include <util/platform.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -88,11 +88,6 @@ constexpr auto S_SIDECHAIN_SOURCE = "sidechain_source";
 #define debugvst3(format, ...) do_log(LOG_DEBUG, format, ## __VA_ARGS__)
 #endif
 // --------------------------------------------------------
-
-struct vst3_audio_info {
-	uint32_t frames;
-	uint64_t timestamp;
-};
 
 struct sidechain_prop_info {
 	obs_property_t *sources;
@@ -450,16 +445,6 @@ static inline void clearDeque(struct deque *buf)
 	deque_pop_front(buf, nullptr, buf->size);
 }
 
-static void resetDequeData(struct Vst3AudioData *filterData)
-{
-	for (size_t i = 0; i < filterData->channels; ++i) {
-		clearDeque(&filterData->inputBuffers[i]);
-		clearDeque(&filterData->outputBuffers[i]);
-	}
-
-	clearDeque(&filterData->infoBuffer);
-}
-
 static void resetSidechainData(struct Vst3AudioData *filterData)
 {
 	std::lock_guard<std::mutex> lock(filterData->sidechainMutex);
@@ -478,9 +463,19 @@ static const char *vst3Name(void *unused)
 
 static void sidechainCapture(void *data, obs_source_t *source, const struct audio_data *audio, bool muted);
 
+static void markPluginProcessingInterrupted(void *data, calldata_t *cd)
+{
+	UNUSED_PARAMETER(cd);
+	auto *filterData{static_cast<struct Vst3AudioData *>(data)};
+	filterData->pluginProcessingInterrupted.store(true, std::memory_order_release);
+}
+
 static void vst3Destroy(void *data)
 {
 	auto *filterData = static_cast<struct Vst3AudioData *>(data);
+	signal_handler_disconnect(obs_source_get_signal_handler(filterData->context), "enable",
+				  markPluginProcessingInterrupted, filterData);
+
 	filterData->bypass.store(true, std::memory_order_relaxed);
 	filterData->sidechainEnabled.store(false, std::memory_order_relaxed);
 
@@ -497,17 +492,12 @@ static void vst3Destroy(void *data)
 	filterData->sidechainLastTimestamp = 0;
 
 	for (size_t i = 0; i < filterData->channels; ++i) {
-		deque_free(&filterData->inputBuffers[i]);
-		deque_free(&filterData->outputBuffers[i]);
 		{
 			std::lock_guard<std::mutex> lock(filterData->sidechainMutex);
 			deque_free(&filterData->sidechainInputBuffers[i]);
 		}
 	}
-	bfree(filterData->copyBuffers[0]);
 	bfree(filterData->sidechainCopyBuffers[0]);
-	deque_free(&filterData->infoBuffer);
-	da_free(filterData->outputData);
 
 	auto plugin = std::atomic_exchange(&filterData->plugin, std::shared_ptr<VST3Plugin>{});
 
@@ -806,23 +796,20 @@ static void *vst3Create(obs_data_t *settings, obs_source_t *filter)
 	filterData->sidechainEnabled.store(false, std::memory_order_relaxed);
 	filterData->noview.store(true, std::memory_order_relaxed);
 
-	filterData->latency = kBufferSizeMilliseconds * 1000000000LL / 1000;
-
-	filterData->copyBuffers[0] = static_cast<float *>(bmalloc(frames * channels * sizeof(float)));
 	filterData->sidechainCopyBuffers[0] = static_cast<float *>(bmalloc(frames * channels * sizeof(float)));
 
 	for (size_t c = 1; c < channels; ++c) {
-		filterData->copyBuffers[c] = filterData->copyBuffers[c - 1] + frames;
 		filterData->sidechainCopyBuffers[c] = filterData->sidechainCopyBuffers[c - 1] + frames;
 	}
 
 	for (size_t i = 0; i < channels; ++i) {
-		deque_reserve(&filterData->inputBuffers[i], 8 * frames * sizeof(float));
-		deque_reserve(&filterData->outputBuffers[i], 8 * frames * sizeof(float));
 		deque_reserve(&filterData->sidechainInputBuffers[i], 8 * frames * sizeof(float));
 	}
 
 	filterData->bypass.store(true, std::memory_order_relaxed);
+
+	signal_handler_connect(obs_source_get_signal_handler(filter), "enable", markPluginProcessingInterrupted,
+			       filterData);
 
 	vst3Update(filterData, settings);
 	return filterData;
@@ -857,12 +844,12 @@ void vst3Save(void *data, obs_data_t *settings)
 }
 
 // -------------- audio processing (incl. sidechain) ---------------
-static inline void preprocessInput(struct Vst3AudioData *filterData, const std::shared_ptr<VST3Plugin> &plugin)
+static inline void preprocessInput(struct Vst3AudioData *filterData, const std::shared_ptr<VST3Plugin> &plugin,
+				   struct obs_audio_data *audio, size_t offset, int frames)
 {
 	const int numberChannels = static_cast<int>(filterData->channels);
 	const int sidechainNumberChannels = plugin->sidechainNumberChannels;
-	const int frames = static_cast<int>(filterData->frames);
-	const size_t segmentSize = filterData->frames * sizeof(float);
+	const size_t segmentSize = static_cast<size_t>(frames) * sizeof(float);
 	const bool hasSidechain = filterData->hasSidechain.load(std::memory_order_relaxed);
 	const bool sidechainEnabled = filterData->sidechainEnabled.load(std::memory_order_relaxed);
 
@@ -875,24 +862,19 @@ static inline void preprocessInput(struct Vst3AudioData *filterData, const std::
 		}
 	}
 
-	for (int i = 0; i < numberChannels; ++i) {
-		deque_pop_front(&filterData->inputBuffers[i], filterData->copyBuffers[i],
-				filterData->frames * sizeof(float));
-	}
-
 	if (hasSidechain && sidechainEnabled) {
 		std::lock_guard<std::mutex> lock(filterData->sidechainMutex);
 		for (int i = 0; i < numberChannels; ++i) {
 			deque_pop_front(&filterData->sidechainInputBuffers[i], filterData->sidechainCopyBuffers[i],
-					filterData->frames * sizeof(float));
+					segmentSize);
 		}
 	}
 
 	for (int ch = 0; ch < numberChannels; ++ch) {
-		auto *inputBuffers = filterData->copyBuffers[ch];
+		auto *inputBuffers = reinterpret_cast<const float *>(audio->data[ch]);
 		float *vstInputBuffers = plugin->channelBuffer32(Steinberg::Vst::kInput, ch);
 		if (inputBuffers && vstInputBuffers) {
-			memcpy(vstInputBuffers, inputBuffers, frames * sizeof(float));
+			memcpy(vstInputBuffers, inputBuffers + offset, segmentSize);
 		}
 	}
 
@@ -918,7 +900,7 @@ static inline void preprocessInput(struct Vst3AudioData *filterData, const std::
 			if (audio_resampler_resample(sidechainResampler.get(), resampled, &outputResamplerFrames,
 						     &timestampOffset,
 						     (const uint8_t **)filterData->sidechainCopyBuffers,
-						     static_cast<uint32_t>(filterData->frames))) {
+						     static_cast<uint32_t>(frames))) {
 				for (int ch = 0; ch < sidechainNumberChannels; ++ch) {
 					auto *inputBuffers = reinterpret_cast<float *>(resampled[ch]);
 					float *vstSidechainInputBuffers =
@@ -935,42 +917,35 @@ static inline void preprocessInput(struct Vst3AudioData *filterData, const std::
 				float *vstSidechainInputBuffers =
 					plugin->auxChannelBuffer32(Steinberg::Vst::kInput, ch);
 				if (inputBuffers && vstSidechainInputBuffers) {
-					memcpy(vstSidechainInputBuffers, inputBuffers, frames * sizeof(float));
+					memcpy(vstSidechainInputBuffers, inputBuffers, segmentSize);
 				}
 			}
 		}
 	}
 }
 
-static inline void process(struct Vst3AudioData *filterData, const std::shared_ptr<VST3Plugin> &plugin)
+static inline void process(struct Vst3AudioData *filterData, const std::shared_ptr<VST3Plugin> &plugin,
+			   struct obs_audio_data *audio, size_t offset, int frames)
 {
 	const int numberChannels = static_cast<int>(filterData->channels);
-	const int frames = static_cast<int>(filterData->frames);
 
-	preprocessInput(filterData, plugin);
-	plugin->process(frames);
-
-	for (int ch = 0; ch < numberChannels; ++ch) {
-		auto *outputBuffers = reinterpret_cast<uint8_t *>(filterData->copyBuffers[ch]);
-		float *vstOutputBuffers = plugin->channelBuffer32(Steinberg::Vst::kOutput, ch);
-		if (outputBuffers && vstOutputBuffers) {
-			memcpy(outputBuffers, vstOutputBuffers, frames * sizeof(float));
-		}
+	preprocessInput(filterData, plugin, audio, offset, frames);
+	if (!plugin->process(frames)) {
+		return;
 	}
 
-	for (size_t i = 0; i < filterData->channels; ++i) {
-		deque_push_back(&filterData->outputBuffers[i], filterData->copyBuffers[i],
-				filterData->frames * sizeof(float));
+	for (int ch = 0; ch < numberChannels; ++ch) {
+		auto *outputBuffers = reinterpret_cast<float *>(audio->data[ch]);
+		float *vstOutputBuffers = plugin->channelBuffer32(Steinberg::Vst::kOutput, ch);
+		if (outputBuffers && vstOutputBuffers) {
+			memcpy(outputBuffers + offset, vstOutputBuffers, frames * sizeof(float));
+		}
 	}
 }
 
-// This re-uses the main logic from obs-filters/noise-suppress.c
 static struct obs_audio_data *vst3FilterAudio(void *data, struct obs_audio_data *audio)
 {
 	auto *filterData = static_cast<Vst3AudioData *>(data);
-	struct vst3_audio_info info = {};
-	size_t segmentSize = filterData->frames * sizeof(float);
-	size_t outputSize;
 	auto plugin = std::atomic_load(&filterData->plugin);
 	bool bypass = filterData->bypass.load(std::memory_order_relaxed);
 
@@ -982,55 +957,19 @@ static struct obs_audio_data *vst3FilterAudio(void *data, struct obs_audio_data 
 		return audio;
 	}
 
-	// If timestamp has dramatically changed, consider it a new stream of audio data. Clear all deques to prevent
-	// old audio data from being processed as part of the new data.
-	if (filterData->lastTimestamp) {
-		int64_t diff =
-			llabs(static_cast<int64_t>(filterData->lastTimestamp) - static_cast<int64_t>(audio->timestamp));
-
-		if (diff > 1000000000LL) {
-			resetDequeData(filterData);
-		}
+	// reset plugin audio buffer
+	if (filterData->pluginProcessingInterrupted.exchange(false, std::memory_order_acq_rel)) {
+		plugin->setProcessing(false);
+		plugin->setProcessing(true);
 	}
 
-	filterData->lastTimestamp = audio->timestamp;
-
-	info.frames = audio->frames;
-	info.timestamp = audio->timestamp;
-	deque_push_back(&filterData->infoBuffer, &info, sizeof(info));
-
-	for (size_t i = 0; i < filterData->channels; ++i) {
-		deque_push_back(&filterData->inputBuffers[i], audio->data[i], audio->frames * sizeof(float));
+	for (size_t offset = 0; offset < audio->frames;) {
+		const size_t frames = std::min(static_cast<size_t>(audio->frames) - offset, filterData->frames);
+		process(filterData, plugin, audio, offset, static_cast<int>(frames));
+		offset += frames;
 	}
 
-	while (filterData->inputBuffers[0].size >= segmentSize) {
-		process(filterData, plugin);
-	}
-
-	memset(&info, 0, sizeof(info));
-	deque_peek_front(&filterData->infoBuffer, &info, sizeof(info));
-	outputSize = info.frames * sizeof(float);
-
-	if (filterData->outputBuffers[0].size < outputSize) {
-		return nullptr;
-	}
-
-	deque_pop_front(&filterData->infoBuffer, nullptr, sizeof(info));
-	// The stride rounds the frame count to a multiple of 8 floats so audio is aligned for the volume-meter.
-	const size_t stride = (static_cast<size_t>(info.frames) + 7) & ~size_t(7);
-	da_resize(filterData->outputData, stride * filterData->channels);
-
-	for (size_t i = 0; i < filterData->channels; ++i) {
-		filterData->outputAudio.data[i] =
-			reinterpret_cast<uint8_t *>(filterData->outputData.array + i * stride);
-		deque_pop_front(&filterData->outputBuffers[i], filterData->outputAudio.data[i], outputSize);
-	}
-
-	filterData->runningSampleCount += info.frames;
-	filterData->systemTime = os_gettime_ns();
-	filterData->outputAudio.frames = info.frames;
-	filterData->outputAudio.timestamp = info.timestamp - filterData->latency;
-	return &filterData->outputAudio;
+	return audio;
 }
 
 static void sidechainCapture(void *data, obs_source_t *source, const struct audio_data *audio, bool muted)

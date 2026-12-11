@@ -20,7 +20,6 @@
 #include <obs-module.h>
 #include <media-io/audio-resampler.h>
 #include <media-io/audio-io.h>
-#include <util/darray.h>
 #include <util/deque.h>
 
 #include <atomic>
@@ -58,24 +57,13 @@ struct Vst3AudioData {
 	size_t frames = 480;
 	size_t channels = 2;
 	speaker_layout layout = SPEAKERS_STEREO;
-	int64_t runningSampleCount = 0;
-	uint64_t systemTime = 0;
-	uint64_t lastTimestamp = 0;
-	uint64_t latency = 0;
 
-	struct deque infoBuffer;
-	struct deque inputBuffers[kMaxPreprocessorChannels];
-	struct deque outputBuffers[kMaxPreprocessorChannels];
 	struct deque sidechainInputBuffers[kMaxPreprocessorChannels];
-
-	float *copyBuffers[kMaxPreprocessorChannels];
 	float *sidechainCopyBuffers[kMaxPreprocessorChannels];
-
-	struct obs_audio_data outputAudio;
-	DARRAY(float) outputData;
 
 	std::atomic<bool> bypass = true;
 	std::atomic<bool> sidechainEnabled = false;
+	std::atomic<bool> pluginProcessingInterrupted = false;
 	std::atomic<bool> noview = true;
 	std::atomic_flag initInProgress = ATOMIC_FLAG_INIT;
 
