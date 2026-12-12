@@ -856,8 +856,9 @@ static inline void preprocessInput(struct Vst3AudioData *filterData, const std::
 	if (hasSidechain && sidechainEnabled) {
 		std::lock_guard<std::mutex> lock(filterData->sidechainMutex);
 		for (int i = 0; i < numberChannels; ++i) {
-			if (filterData->sidechainInputBuffers[i].size < segmentSize) {
-				deque_push_back_zero(&filterData->sidechainInputBuffers[i], segmentSize);
+			const size_t queuedSize = filterData->sidechainInputBuffers[i].size;
+			if (queuedSize < segmentSize) {
+				deque_push_back_zero(&filterData->sidechainInputBuffers[i], segmentSize - queuedSize);
 			}
 		}
 	}
@@ -961,6 +962,7 @@ static struct obs_audio_data *vst3FilterAudio(void *data, struct obs_audio_data 
 	if (filterData->pluginProcessingInterrupted.exchange(false, std::memory_order_acq_rel)) {
 		plugin->setProcessing(false);
 		plugin->setProcessing(true);
+		resetSidechainData(filterData);
 	}
 
 	for (size_t offset = 0; offset < audio->frames;) {
